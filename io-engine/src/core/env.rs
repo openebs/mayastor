@@ -613,8 +613,8 @@ impl MayastorCliArgs {
 
     /// The TLS configuration for the gRPC server, if any.
     ///
-    /// Returns [`GrpcServerTls::Auto`] for an ephemeral self-signed
-    /// certificate, or [`GrpcServerTls::Files`] for file-backed certificates.
+    /// Returns [`Auto`](grpc::tls::GrpcServerTls::Auto) for an ephemeral self-signed
+    /// certificate, or [`Files`](grpc::tls::GrpcServerTls::Files) for file-backed certificates.
     pub fn grpc_tls(&self) -> Result<Option<grpc::tls::GrpcServerTls>, String> {
         if self.grpc_auto_tls {
             return Ok(Some(grpc::tls::GrpcServerTls::Auto));
