@@ -15,13 +15,14 @@ use spdk_rs::{
         spdk_nvmf_ctrlr_set_cpl_error_cb, spdk_nvmf_ns_get_bdev, spdk_nvmf_ns_opts,
         spdk_nvmf_request, spdk_nvmf_subsystem, spdk_nvmf_subsystem_add_host,
         spdk_nvmf_subsystem_add_listener, spdk_nvmf_subsystem_add_ns_ext,
-        spdk_nvmf_subsystem_create, spdk_nvmf_subsystem_destroy,
+        spdk_nvmf_subsystem_create_ext, spdk_nvmf_subsystem_destroy,
         spdk_nvmf_subsystem_disconnect_host, spdk_nvmf_subsystem_event,
         spdk_nvmf_subsystem_get_first, spdk_nvmf_subsystem_get_first_host,
         spdk_nvmf_subsystem_get_first_listener, spdk_nvmf_subsystem_get_first_ns,
         spdk_nvmf_subsystem_get_next, spdk_nvmf_subsystem_get_next_host,
         spdk_nvmf_subsystem_get_next_listener, spdk_nvmf_subsystem_get_nqn,
-        spdk_nvmf_subsystem_listener_get_trid, spdk_nvmf_subsystem_pause_ext,
+        spdk_nvmf_subsystem_listener_get_trid, spdk_nvmf_subsystem_opts,
+        spdk_nvmf_subsystem_opts_init, spdk_nvmf_subsystem_pause_ext,
         spdk_nvmf_subsystem_remove_host, spdk_nvmf_subsystem_remove_ns,
         spdk_nvmf_subsystem_resume_ext, spdk_nvmf_subsystem_set_allow_any_host,
         spdk_nvmf_subsystem_set_ana_reporting, spdk_nvmf_subsystem_set_ana_state,
@@ -414,13 +415,34 @@ impl NvmfSubsystem {
         let ss = match NVMF_TGT.with(|t| {
             let tgt = t.borrow().tgt.as_ptr();
 
-            let ss =
-                unsafe { spdk_nvmf_subsystem_create(tgt, nqn.as_ptr(), SPDK_NVMF_SUBTYPE_NVME, 1) };
+            // Start from the SPDK defaults, then override what we need.
+            let mut opts: spdk_nvmf_subsystem_opts = unsafe { std::mem::zeroed() };
+            unsafe {
+                spdk_nvmf_subsystem_opts_init(
+                    SPDK_NVMF_SUBTYPE_NVME,
+                    &mut opts,
+                    std::mem::size_of::<spdk_nvmf_subsystem_opts>() as u64,
+                )
+            };
+            // One namespace per subsystem (1n-1t).
+            opts.__bindgen_anon_1.max_namespaces = 1;
+            // SPDK 26.05 defaults these to 1 GiB (DMRSL) and 16 MiB (WZSL) and
+            // reports them in the NVM command set Identify Controller. A host
+            // then issues discards/write zeroes of that size even though the
+            // device may not support unmap (e.g. aio bdevs without fallocate),
+            // which faults the nexus. 0 means "no limit advertised", which is
+            // the pre-26.05 behaviour.
+            opts.dmrsl = 0;
+            opts.wzsl = 0;
+
+            let ss = unsafe {
+                spdk_nvmf_subsystem_create_ext(tgt, nqn.as_ptr(), SPDK_NVMF_SUBTYPE_NVME, &opts)
+            };
             if !ss.is_null() {
                 return Ok(ss);
             }
 
-            // try to decipher why it's failed (the spdk_nvmf_subsystem_create provides no help)
+            // try to decipher why it's failed (the spdk_nvmf_subsystem_create_ext provides no help)
             if !unsafe { spdk_nvmf_tgt_find_subsystem(tgt, nqn.as_ptr()) }.is_null() {
                 return Err(Errno::EEXIST);
             }
