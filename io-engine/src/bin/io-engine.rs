@@ -54,6 +54,7 @@ fn start_tokio_runtime(args: &MayastorCliArgs) -> Result<(), Box<dyn std::error:
     let node_nqn = args.make_hostnqn();
     let grpc_tls = args.grpc_tls()?;
     let hb_interval = args.hb_interval.map(Into::into);
+    let hb_initial_interval = args.hb_initial_interval.map(Into::into);
     let hb_timeout = args.hb_timeout.map(Into::into);
 
     let ps_endpoint = args.ps_endpoint.clone();
@@ -180,6 +181,7 @@ fn start_tokio_runtime(args: &MayastorCliArgs) -> Result<(), Box<dyn std::error:
                     api_versions,
                     grpc_tls,
                     hb_interval,
+                    hb_initial_interval,
                     hb_timeout,
                 ) {
                     error!("Failed to initialise the registration client: {error}");
