@@ -157,6 +157,10 @@ pub struct MayastorCliArgs {
     /// Takes precedence over the legacy MAYASTOR_HB_TIMEOUT_SEC (whole seconds).
     #[clap(long = "hb-timeout", env = "MAYASTOR_HB_TIMEOUT")]
     pub hb_timeout: Option<humantime::Duration>,
+    /// Registration heartbeat initial connect interval. {n}
+    /// Accepts a humantime duration, e.g. "5s", "500ms", "1s 500ms".
+    #[clap(long = "hb-initial-interval", env = "MAYASTOR_HB_INITIAL_INTERVAL")]
+    pub hb_initial_interval: Option<humantime::Duration>,
     /// Path to the TLS server certificate chain for the gRPC server. {n}
     /// Must be provided together with the private key.
     #[clap(

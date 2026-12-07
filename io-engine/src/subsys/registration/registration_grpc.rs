@@ -49,9 +49,11 @@ struct Configuration {
     /// gRPC endpoint of the server provided by mayastor
     grpc_endpoint: String,
     /// heartbeat interval (how often the register message is sent)
-    hb_interval_sec: Duration,
+    hb_interval: Duration,
+    /// initial for retrying re-connection to the server
+    hb_initial_interval: Option<Duration>,
     /// how long we wait to send a registration message before timing out
-    hb_timeout_sec: Duration,
+    hb_timeout: Duration,
     /// ApiVersion to be supported by the instance
     api_versions: Vec<ApiVersion>,
     /// Uuid that is randomly generated on process start.
@@ -84,6 +86,7 @@ impl Registration {
         api_versions: Vec<ApiVersion>,
         grpc_tls: Option<crate::grpc::tls::GrpcServerTls>,
         hb_interval: Option<Duration>,
+        hb_initial_interval: Option<Duration>,
         hb_timeout: Option<Duration>,
     ) -> Result<(), String> {
         GRPC_REGISTRATION.get_or_try_init(|| {
@@ -95,6 +98,7 @@ impl Registration {
                 api_versions,
                 grpc_tls,
                 hb_interval,
+                hb_initial_interval,
                 hb_timeout,
             )
         })?;
@@ -111,6 +115,7 @@ impl Registration {
         api_versions: Vec<ApiVersion>,
         grpc_tls: Option<crate::grpc::tls::GrpcServerTls>,
         hb_interval: Option<Duration>,
+        hb_initial_interval: Option<Duration>,
         hb_timeout: Option<Duration>,
     ) -> Result<Self, String> {
         let (msg_sender, msg_receiver) = async_channel::unbounded::<()>();
@@ -119,13 +124,14 @@ impl Registration {
             node: node.to_owned(),
             node_nqn: node_nqn.to_owned(),
             grpc_endpoint: grpc_endpoint.to_owned(),
-            hb_interval_sec: hb_interval.unwrap_or_else(|| {
+            hb_interval: hb_interval.unwrap_or_else(|| {
                 match env::var("MAYASTOR_HB_INTERVAL_SEC").map(|v| v.parse::<u64>()) {
                     Ok(Ok(num)) => Duration::from_secs(num),
                     _ => HB_INTERVAL_SEC,
                 }
             }),
-            hb_timeout_sec: hb_timeout.unwrap_or_else(|| {
+            hb_initial_interval,
+            hb_timeout: hb_timeout.unwrap_or_else(|| {
                 match env::var("MAYASTOR_HB_TIMEOUT_SEC").map(|v| v.parse::<u64>()) {
                     Ok(Ok(num)) => Duration::from_secs(num),
                     _ => HB_TIMEOUT_SEC,
@@ -142,8 +148,8 @@ impl Registration {
             registration_addr
         };
         let endpoint = tonic::transport::Endpoint::from(registration_addr)
-            .connect_timeout(config.hb_timeout_sec)
-            .timeout(config.hb_timeout_sec)
+            .connect_timeout(config.hb_timeout)
+            .timeout(config.hb_timeout)
             .http2_keep_alive_interval(HTTP_KEEP_ALIVE_INTERVAL)
             .keep_alive_timeout(HTTP_KEEP_ALIVE_TIMEOUT);
         let channel = crate::grpc::tls::registration_channel(&endpoint, grpc_tls.as_ref())?;
@@ -225,22 +231,33 @@ impl Registration {
     /// Connect to the server and start emitting periodic register
     /// requests.
     pub async fn run_loop(&mut self) {
-        let mut show_error: bool = true;
+        let mut show_error = true;
+        let mut first_register = true;
         info!(
-            "Registering '{:?}' with grpc server {} ...",
+            "Registering '{}' with grpc server {} ...",
             self.config.node, self.config.grpc_endpoint
         );
         let mut rcv_chan = Box::pin(self.rcv_chan.clone());
+        let connect_interval = self
+            .config
+            .hb_initial_interval
+            .unwrap_or(self.config.hb_interval);
         loop {
             match self.register().await {
                 Ok(_) => {
-                    if !show_error {
+                    if first_register || !show_error {
+                        let p = if first_register {
+                            "Registered"
+                        } else {
+                            "Re-registered"
+                        };
                         info!(
-                            "Re-registered '{:?}' with grpc server {} ...",
+                            "{p} '{}' with grpc server {}",
                             self.config.node, self.config.grpc_endpoint
                         );
                     }
                     show_error = true;
+                    first_register = false;
                 }
                 Err(err) => {
                     if show_error {
@@ -249,8 +266,13 @@ impl Registration {
                     }
                 }
             };
+            let connect_interval = if first_register {
+                connect_interval
+            } else {
+                self.config.hb_interval
+            };
             select! {
-                _ = tokio::time::sleep(self.config.hb_interval_sec).fuse() => continue,
+                _ = tokio::time::sleep(connect_interval).fuse() => continue,
                 msg = rcv_chan.next().fuse() => {
                     match msg {
                         Some(_) => info!("Messages have not been implemented yet"),
