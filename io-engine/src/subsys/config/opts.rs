@@ -347,11 +347,30 @@ impl From<NvmfTransportOpts> for spdk_nvmf_transport_opts {
                 oncs: spdk_nvme_cdata_oncs { raw: u16::MAX },
                 fuses: unsafe { std::mem::transmute::<u16, spdk_nvme_cdata_fuses>(u16::MAX) },
                 reserved82: Default::default(),
-                // Keep the SPDK default for the large buffer cache.
-                iobuf_large_cache_size: u32::MAX,
+                iobuf_large_cache_size: o.iobuf_large_cache_size(),
             },
             opts_size
         )
+    }
+}
+
+impl NvmfTransportOpts {
+    /// Per-poll-group large iobuf cache size, sized as SPDK v25.05 did it: `buf_cache_size`
+    /// large buffers when the io unit does not fit a small iobuf buffer, otherwise none.
+    /// With the defaults that is 64 for TCP (128 KiB io unit) and 0 for RDMA (8 KiB).
+    ///
+    /// SPDK v26.05 made this a separate transport option whose default, `UINT32_MAX`,
+    /// reserves half of the large iobuf pool per transport: with both TCP and RDMA
+    /// enabled that takes the whole pool and leaves nothing for the bdev channels.
+    ///
+    /// Relies on the iobuf options having been applied already (see `Config::apply`).
+    fn iobuf_large_cache_size(&self) -> u32 {
+        let iobuf = IoBufOpts::default().get();
+        if self.io_unit_size > iobuf.small_bufsize {
+            self.buf_cache_size
+        } else {
+            0
+        }
     }
 }
 
