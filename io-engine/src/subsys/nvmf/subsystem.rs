@@ -4,6 +4,7 @@ use std::{
     fmt::{self, Debug, Display, Formatter},
     mem::zeroed,
     ptr::{self, NonNull},
+    time::Duration,
 };
 
 use futures::channel::oneshot;
@@ -44,6 +45,7 @@ use crate::{
     eventing::{host_events::HostTargetMeta, EventMetaGen, EventWithMeta},
     ffihelper::{cb_arg, done_cb, AsStr, FfiResult, IntoCString},
     lvs::Lvol,
+    sleep::mayastor_sleep,
     subsys::{
         config::opts::NvmfTgtTransport,
         make_subsystem_serial,
@@ -575,6 +577,60 @@ impl NvmfSubsystem {
         self.destroy_unsafe()
     }
 
+    /// Removes the namespace and destroys the subsystem, reporting when the
+    /// destruction has completed.
+    ///
+    /// `spdk_nvmf_subsystem_destroy()` may finish asynchronously (while the
+    /// subsystem still has controllers attached it returns `-EINPROGRESS` and
+    /// frees the subsystem later), so returning from it does not mean the
+    /// subsystem is gone from the target.
+    ///
+    /// - `Ok(None)`: destroyed synchronously, there is nothing to wait for.
+    /// - `Ok(Some(rx))`: destruction continues asynchronously, `rx` completes
+    ///   once the subsystem has been freed and removed from the target.
+    /// - `Err(rc)`: SPDK refused to destroy the subsystem. `-EALREADY` means a
+    ///   destruction started earlier is still in progress; no completion can
+    ///   be registered for it, so the caller has to poll for the subsystem to
+    ///   disappear.
+    ///
+    /// # Safety
+    ///
+    /// The subsystem must paused or stopped.
+    pub(crate) unsafe fn shutdown_with_completion_unsafe(
+        &self,
+    ) -> Result<Option<oneshot::Receiver<()>>, i32> {
+        extern "C" fn destroy_done(arg: *mut c_void) {
+            // SAFETY: `arg` is the sender leaked below, SPDK calls this once.
+            let tx = unsafe { Box::from_raw(arg as *mut oneshot::Sender<()>) };
+            let _ = tx.send(());
+        }
+
+        if spdk_nvmf_subsystem_remove_ns(self.0.as_ptr(), 1) != 0 {
+            error!(?self, "failed to remove namespace while destroying");
+        }
+
+        if (*self.0.as_ptr()).destroy_state == NVMF_SUBSYSTEM_DESTROY_IN_PROGRESS {
+            return Err(-libc::EALREADY);
+        }
+
+        let (tx, rx) = oneshot::channel();
+        let arg = Box::into_raw(Box::new(tx));
+
+        match spdk_nvmf_subsystem_destroy(self.0.as_ptr(), Some(destroy_done), arg as *mut c_void) {
+            0 => {
+                // Completed synchronously, the callback is not called.
+                drop(Box::from_raw(arg));
+                Ok(None)
+            }
+            rc if rc == -libc::EINPROGRESS => Ok(Some(rx)),
+            rc => {
+                // Rejected, the callback was not registered.
+                drop(Box::from_raw(arg));
+                Err(rc)
+            }
+        }
+    }
+
     /// Destroys the SPDK object for subsystem.
     ///
     /// # Safety
@@ -1041,14 +1097,38 @@ impl NvmfSubsystem {
                 .map(|s| s.into_iter().collect())
                 .unwrap_or_default();
 
+            // Destructions that finish asynchronously, and ones that were already
+            // running before we got here.
+            let mut pending = Vec::new();
+            let mut already = Vec::new();
+
             for s in subsystems {
                 if matches!(s.subtype(), SubType::Discovery) {
                     continue;
                 }
                 let nqn = s.get_nqn();
-                let rc = unsafe { s.shutdown_unsafe() };
-                if rc != 0 && rc != -libc::EINPROGRESS {
-                    warn!("Failed to destroy subsystem '{nqn}' at shutdown: {rc}");
+                match unsafe { s.shutdown_with_completion_unsafe() } {
+                    Ok(None) => {}
+                    Ok(Some(rx)) => pending.push((nqn, rx)),
+                    Err(rc) if rc == -libc::EALREADY => already.push(nqn),
+                    Err(rc) => {
+                        warn!("Failed to destroy subsystem '{nqn}' at shutdown: {rc}");
+                    }
+                }
+            }
+
+            // The target must not be destroyed while a subsystem is still being
+            // destroyed: it would stay in the target's subsystem tree, the target
+            // destructor would free the target under it and the pending subsystem
+            // destructor would then use the freed target.
+            for (nqn, rx) in pending {
+                if rx.await.is_err() {
+                    warn!("Lost the destroy completion of subsystem '{nqn}'");
+                }
+            }
+            for nqn in already {
+                while NvmfSubsystem::nqn_lookup_(&nqn).is_some() {
+                    let _ = mayastor_sleep(Duration::from_millis(10)).await;
                 }
             }
 
