@@ -4,6 +4,7 @@ use std::{
     fmt::{self, Debug, Display, Formatter},
     mem::zeroed,
     ptr::{self, NonNull},
+    time::Duration,
 };
 
 use futures::channel::oneshot;
@@ -44,6 +45,7 @@ use crate::{
     eventing::{host_events::HostTargetMeta, EventMetaGen, EventWithMeta},
     ffihelper::{cb_arg, done_cb, AsStr, FfiResult, IntoCString},
     lvs::Lvol,
+    sleep::mayastor_sleep,
     subsys::{
         config::opts::NvmfTgtTransport,
         make_subsystem_serial,
@@ -1026,7 +1028,7 @@ impl NvmfSubsystem {
         Ok(())
     }
 
-    /// Destroy all non-discovery subsystems associated with our target, subsystems must be in
+    /// Destroy all NVMf subsystems associated with our target, subsystems must be in
     /// stopped state.
     ///
     /// This must happen before `spdk_nvmf_tgt_destroy()`: that call stops the transport listener
@@ -1041,14 +1043,36 @@ impl NvmfSubsystem {
                 .map(|s| s.into_iter().collect())
                 .unwrap_or_default();
 
+            // Subsystems whose destruction has not finished yet.
+            let mut pending = Vec::new();
+
             for s in subsystems {
                 if matches!(s.subtype(), SubType::Discovery) {
                     continue;
                 }
                 let nqn = s.get_nqn();
-                let rc = unsafe { s.shutdown_unsafe() };
-                if rc != 0 && rc != -libc::EINPROGRESS {
-                    warn!("Failed to destroy subsystem '{nqn}' at shutdown: {rc}");
+                // Already being destroyed, e.g. by an unshare that returned before the
+                // destruction completed: its namespace is already gone, only wait for it.
+                if unsafe { (*s.0.as_ptr()).destroy_state } == NVMF_SUBSYSTEM_DESTROY_IN_PROGRESS {
+                    pending.push(nqn);
+                    continue;
+                }
+                match unsafe { s.shutdown_unsafe() } {
+                    0 => {}
+                    // Controllers are still attached, SPDK frees the subsystem later.
+                    rc if rc == -libc::EINPROGRESS => pending.push(nqn),
+                    rc => warn!("Failed to destroy subsystem '{nqn}' at shutdown: {rc}"),
+                }
+            }
+
+            // The target must not be destroyed while a subsystem is still being destroyed: it
+            // would stay in the target's subsystem tree, the target destructor would free the
+            // target under it and the pending subsystem destructor would then use the freed
+            // target. A subsystem that is no longer found in the tree has been freed: SPDK
+            // removes it from the tree right before freeing it.
+            for nqn in pending {
+                while NvmfSubsystem::nqn_lookup_(&nqn).is_some() {
+                    let _ = mayastor_sleep(Duration::from_millis(10)).await;
                 }
             }
 
