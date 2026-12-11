@@ -4,6 +4,7 @@ use std::{
     fmt::{self, Debug, Display, Formatter},
     mem::zeroed,
     ptr::{self, NonNull},
+    time::Duration,
 };
 
 use futures::channel::oneshot;
@@ -15,13 +16,14 @@ use spdk_rs::{
         spdk_nvmf_ctrlr_set_cpl_error_cb, spdk_nvmf_ns_get_bdev, spdk_nvmf_ns_opts,
         spdk_nvmf_request, spdk_nvmf_subsystem, spdk_nvmf_subsystem_add_host,
         spdk_nvmf_subsystem_add_listener, spdk_nvmf_subsystem_add_ns_ext,
-        spdk_nvmf_subsystem_create, spdk_nvmf_subsystem_destroy,
+        spdk_nvmf_subsystem_create_ext, spdk_nvmf_subsystem_destroy,
         spdk_nvmf_subsystem_disconnect_host, spdk_nvmf_subsystem_event,
         spdk_nvmf_subsystem_get_first, spdk_nvmf_subsystem_get_first_host,
         spdk_nvmf_subsystem_get_first_listener, spdk_nvmf_subsystem_get_first_ns,
         spdk_nvmf_subsystem_get_next, spdk_nvmf_subsystem_get_next_host,
         spdk_nvmf_subsystem_get_next_listener, spdk_nvmf_subsystem_get_nqn,
-        spdk_nvmf_subsystem_listener_get_trid, spdk_nvmf_subsystem_pause_ext,
+        spdk_nvmf_subsystem_listener_get_trid, spdk_nvmf_subsystem_opts,
+        spdk_nvmf_subsystem_opts_init, spdk_nvmf_subsystem_pause_ext,
         spdk_nvmf_subsystem_remove_host, spdk_nvmf_subsystem_remove_ns,
         spdk_nvmf_subsystem_resume_ext, spdk_nvmf_subsystem_set_allow_any_host,
         spdk_nvmf_subsystem_set_ana_reporting, spdk_nvmf_subsystem_set_ana_state,
@@ -43,6 +45,7 @@ use crate::{
     eventing::{host_events::HostTargetMeta, EventMetaGen, EventWithMeta},
     ffihelper::{cb_arg, done_cb, AsStr, FfiResult, IntoCString},
     lvs::Lvol,
+    sleep::mayastor_sleep,
     subsys::{
         config::opts::NvmfTgtTransport,
         make_subsystem_serial,
@@ -105,10 +108,10 @@ impl Debug for NvmfSubsystem {
                 .field("id", &self.0.as_ref().id)
                 .field("subtype", &self.subtype().to_string())
                 .field("subnqn", &self.0.as_ref().subnqn.as_str().to_string())
-                .field("sn", &self.0.as_ref().sn.as_str().to_string())
-                .field("mn", &self.0.as_ref().mn.as_str().to_string())
+                .field("sn", &self.0.as_ref().opts.sn.as_str().to_string())
+                .field("mn", &self.0.as_ref().opts.mn.as_str().to_string())
                 .field("allow_any_host", &self.0.as_ref().allow_any_host)
-                .field("ana_reporting", &self.0.as_ref().flags.ana_reporting())
+                .field("ana_reporting", &self.0.as_ref().opts.ana_reporting)
                 .field("listeners", &self.listeners_to_vec())
                 .finish()
         }
@@ -414,13 +417,32 @@ impl NvmfSubsystem {
         let ss = match NVMF_TGT.with(|t| {
             let tgt = t.borrow().tgt.as_ptr();
 
-            let ss =
-                unsafe { spdk_nvmf_subsystem_create(tgt, nqn.as_ptr(), SPDK_NVMF_SUBTYPE_NVME, 1) };
+            // Start from the SPDK defaults, then override what we need.
+            let mut opts: spdk_nvmf_subsystem_opts = unsafe { std::mem::zeroed() };
+            unsafe {
+                spdk_nvmf_subsystem_opts_init(
+                    SPDK_NVMF_SUBTYPE_NVME,
+                    &mut opts,
+                    std::mem::size_of::<spdk_nvmf_subsystem_opts>() as u64,
+                )
+            };
+            // One namespace per subsystem (1n-1t).
+            opts.__bindgen_anon_1.max_namespaces = 1;
+            // SPDK 26.05 defaults these to 1 GiB (DMRSL) and 16 MiB (WZSL) and reports them in the NVM
+            // command set Identify Controller. A host then issues discards/write zeroes of that size
+            // even though the device may not support unmap (e.g. aio bdevs without fallocate), which
+            // faults the nexus. 0 means "no limit advertised", which is the pre-26.05 behaviour.
+            opts.dmrsl = 0;
+            opts.wzsl = 0;
+
+            let ss = unsafe {
+                spdk_nvmf_subsystem_create_ext(tgt, nqn.as_ptr(), SPDK_NVMF_SUBTYPE_NVME, &opts)
+            };
             if !ss.is_null() {
                 return Ok(ss);
             }
 
-            // try to decipher why it's failed (the spdk_nvmf_subsystem_create provides no help)
+            // try to decipher why it's failed (the spdk_nvmf_subsystem_create_ext provides no help)
             if !unsafe { spdk_nvmf_tgt_find_subsystem(tgt, nqn.as_ptr()) }.is_null() {
                 return Err(Errno::EEXIST);
             }
@@ -553,6 +575,60 @@ impl NvmfSubsystem {
         }
 
         self.destroy_unsafe()
+    }
+
+    /// Removes the namespace and destroys the subsystem, reporting when the
+    /// destruction has completed.
+    ///
+    /// `spdk_nvmf_subsystem_destroy()` may finish asynchronously (while the
+    /// subsystem still has controllers attached it returns `-EINPROGRESS` and
+    /// frees the subsystem later), so returning from it does not mean the
+    /// subsystem is gone from the target.
+    ///
+    /// - `Ok(None)`: destroyed synchronously, there is nothing to wait for.
+    /// - `Ok(Some(rx))`: destruction continues asynchronously, `rx` completes
+    ///   once the subsystem has been freed and removed from the target.
+    /// - `Err(rc)`: SPDK refused to destroy the subsystem. `-EALREADY` means a
+    ///   destruction started earlier is still in progress; no completion can
+    ///   be registered for it, so the caller has to poll for the subsystem to
+    ///   disappear.
+    ///
+    /// # Safety
+    ///
+    /// The subsystem must paused or stopped.
+    pub(crate) unsafe fn shutdown_with_completion_unsafe(
+        &self,
+    ) -> Result<Option<oneshot::Receiver<()>>, i32> {
+        extern "C" fn destroy_done(arg: *mut c_void) {
+            // SAFETY: `arg` is the sender leaked below, SPDK calls this once.
+            let tx = unsafe { Box::from_raw(arg as *mut oneshot::Sender<()>) };
+            let _ = tx.send(());
+        }
+
+        if spdk_nvmf_subsystem_remove_ns(self.0.as_ptr(), 1) != 0 {
+            error!(?self, "failed to remove namespace while destroying");
+        }
+
+        if (*self.0.as_ptr()).destroy_state == NVMF_SUBSYSTEM_DESTROY_IN_PROGRESS {
+            return Err(-libc::EALREADY);
+        }
+
+        let (tx, rx) = oneshot::channel();
+        let arg = Box::into_raw(Box::new(tx));
+
+        match spdk_nvmf_subsystem_destroy(self.0.as_ptr(), Some(destroy_done), arg as *mut c_void) {
+            0 => {
+                // Completed synchronously, the callback is not called.
+                drop(Box::from_raw(arg));
+                Ok(None)
+            }
+            rc if rc == -libc::EINPROGRESS => Ok(Some(rx)),
+            rc => {
+                // Rejected, the callback was not registered.
+                drop(Box::from_raw(arg));
+                Err(rc)
+            }
+        }
     }
 
     /// Destroys the SPDK object for subsystem.
@@ -710,6 +786,7 @@ impl NvmfSubsystem {
                 host_cstr.as_ptr(),
                 Some(done_cb),
                 cb_arg(s),
+                0,
             );
         }
 
@@ -1005,11 +1082,56 @@ impl NvmfSubsystem {
         Ok(())
     }
 
-    /// destroy all subsystems associated with our target, subsystems must be in
-    /// stopped state
+    /// Destroy all non-discovery subsystems associated with our target, subsystems must be in
+    /// stopped state.
+    ///
+    /// This must happen before `spdk_nvmf_tgt_destroy()`: that call stops the transport listener
+    /// once per remaining subsystem, and the first stop releases the listener (clearing its `trid`
+    /// in every other subsystem that shares it), tripping an assertion in SPDK 26.05 for the next
+    /// subsystem. Destroying a subsystem only unlinks its listeners, so by the time the target is
+    /// destroyed only the discovery subsystem is left.
     pub fn destroy_all() {
         Reactors::master().send_future(async {
-            // NvmfSubsystem::first().iter().for_each(|s| s.destroy());
+            // Collect first: destroying a subsystem invalidates its `next` link.
+            let subsystems: Vec<_> = NvmfSubsystem::first()
+                .map(|s| s.into_iter().collect())
+                .unwrap_or_default();
+
+            // Destructions that finish asynchronously, and ones that were already
+            // running before we got here.
+            let mut pending = Vec::new();
+            let mut already = Vec::new();
+
+            for s in subsystems {
+                if matches!(s.subtype(), SubType::Discovery) {
+                    continue;
+                }
+                let nqn = s.get_nqn();
+                match unsafe { s.shutdown_with_completion_unsafe() } {
+                    Ok(None) => {}
+                    Ok(Some(rx)) => pending.push((nqn, rx)),
+                    Err(rc) if rc == -libc::EALREADY => already.push(nqn),
+                    Err(rc) => {
+                        warn!("Failed to destroy subsystem '{nqn}' at shutdown: {rc}");
+                    }
+                }
+            }
+
+            // The target must not be destroyed while a subsystem is still being
+            // destroyed: it would stay in the target's subsystem tree, the target
+            // destructor would free the target under it and the pending subsystem
+            // destructor would then use the freed target.
+            for (nqn, rx) in pending {
+                if rx.await.is_err() {
+                    warn!("Lost the destroy completion of subsystem '{nqn}'");
+                }
+            }
+            for nqn in already {
+                while NvmfSubsystem::nqn_lookup_(&nqn).is_some() {
+                    let _ = mayastor_sleep(Duration::from_millis(10)).await;
+                }
+            }
+
             NVMF_TGT.with(|t| {
                 let mut tgt = t.borrow_mut();
                 tgt.next_state()
@@ -1120,7 +1242,7 @@ impl NvmfSubsystem {
 
     pub fn subtype(&self) -> SubType {
         unsafe {
-            match self.0.as_ref().subtype {
+            match self.0.as_ref().opts.type_ {
                 SPDK_NVMF_SUBTYPE_DISCOVERY => SubType::Discovery,
                 SPDK_NVMF_SUBTYPE_NVME => SubType::Nvme,
                 _ => panic!("unknown NVMe subtype"),

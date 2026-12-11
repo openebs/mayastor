@@ -18,7 +18,7 @@ use url::Url;
 use spdk_rs::{
     libspdk::{
         create_malloc_disk, delete_malloc_disk, malloc_bdev_opts, resize_malloc_disk, spdk_bdev,
-        SPDK_DIF_DISABLE,
+        SPDK_DIF_DISABLE, SPDK_ENV_NUMA_ID_ANY,
     },
     UntypedBdev,
 };
@@ -216,6 +216,7 @@ impl CreateDestroy for Malloc {
                 dif_type: SPDK_DIF_DISABLE,
                 dif_is_head_of_md: false,
                 dif_pi_format: 0,
+                numa_id: SPDK_ENV_NUMA_ID_ANY,
             };
 
             create_malloc_disk(&mut bdev, &opts)
