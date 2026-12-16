@@ -2,7 +2,7 @@
 //! Main file to register additional subsystems
 
 pub use config::{
-    opts::{NexusOpts, NvmeBdevOpts},
+    opts::{IoBufOpts, NexusOpts, NvmeBdevOpts},
     pool::PoolConfig,
     Config, ConfigSubsystem,
 };
