@@ -2,10 +2,10 @@ use io_engine::{
     bdev_api::bdev_create,
     constants::NVME_NQN_PREFIX,
     core::{mayastor_env_stop, MayastorCliArgs, MayastorEnvironment, Reactor, UntypedBdev},
-    subsys::{NvmfSubsystem, SubType},
+    subsys::{IoBufOpts, NvmfSubsystem, SubType},
 };
 
-use io_engine_tests::{delete_rdma_rxe_device, setup_rdma_rxe_device};
+use io_engine_tests::{delete_rdma_rxe_device, file_io::DataSize, setup_rdma_rxe_device};
 
 pub mod common;
 use common::{
@@ -24,7 +24,8 @@ use common::{
         },
         Binary, Builder, ComposeTest, NetworkMode,
     },
-    nvme::{nvme_connect, nvme_disconnect_nqn},
+    fio::{FioBuilder, FioJobBuilder, FioJobResult},
+    nvme::{list_mayastor_nvme_devices, nvme_connect, nvme_disconnect_nqn},
 };
 use regex::Regex;
 
@@ -328,7 +329,57 @@ async fn test_rdma_target() {
     let nqn = format!("{NVME_NQN_PREFIX}:{}", nexus_name());
     let conn_status = nvme_connect(host, &nqn, "rdma", true);
     assert!(conn_status.success());
+
+    let dev = get_mayastor_nvme_device();
+
+    // IOs larger than the iobuf small buffer size are served from the large iobuf pool, even
+    // though the RDMA transport has no large buffer cache.
+    let large_iobuf_bs = 3 * u64::from(IoBufOpts::default().small_bufsize);
+    let size = 8 * 1024 * 1024;
+
+    assert!(
+        size > (large_iobuf_bs * 4),
+        "Ensure FIO runs span multiple large iobuf",
+    );
+
+    let fio = FioBuilder::new()
+        .with_job(
+            FioJobBuilder::new()
+                .with_name("j-0")
+                .with_direct(true)
+                .with_ioengine("libaio")
+                .with_iodepth(16)
+                .with_filename(&dev)
+                .with_size(size)
+                .with_rw("rw")
+                .build(),
+        )
+        .with_job(
+            FioJobBuilder::new()
+                .with_name("j-1")
+                .with_direct(true)
+                .with_ioengine("libaio")
+                .with_iodepth(16)
+                .with_offset(size)
+                .with_bs(DataSize::from_bytes(large_iobuf_bs))
+                .with_filename(&dev)
+                .with_size(size * 2) // because we start at size
+                .with_rw("rw")
+                .build(),
+        )
+        .build();
+
+    let res = tokio::spawn(async move { fio.run() }).await.unwrap();
+
     nvme_disconnect_nqn(&nqn);
+
+    for job in ["j-0", "j-1"] {
+        assert!(
+            matches!(res.find_job(job).map(|j| j.result), Some(FioJobResult::Ok)),
+            "fio job {} failed",
+            job
+        );
+    }
 
     // Test TCP is still working with the same containers, but using ms_1 which is not configured for RDMA.
 
@@ -381,4 +432,11 @@ async fn test_rdma_target() {
     // deleted.
     test.down().await;
     delete_rdma_rxe_device();
+}
+
+// todo: refactor these test utils all over the code, ensuring we get the "right" NVMe device for the test.
+fn get_mayastor_nvme_device() -> String {
+    let nvme_ms = list_mayastor_nvme_devices();
+    assert_eq!(nvme_ms.len(), 1);
+    format!("/dev/{}", nvme_ms[0].device)
 }
