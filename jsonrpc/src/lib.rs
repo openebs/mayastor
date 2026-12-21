@@ -76,12 +76,19 @@ where
     trace!("JSON request: {}", String::from_utf8_lossy(&buf));
 
     socket.write_all(&buf).await?;
-    socket.shutdown().await?;
 
+    // Keep the write side open: since SPDK v26.05 (upstream 274643bf2) the server takes
+    // the end of the request stream as a closed connection, and drops the reply of any
+    // request that is still running. So read until a complete reply has arrived.
     buf.clear();
-    socket.read_to_end(&mut buf).await?;
-
-    parse_reply(&buf)
+    loop {
+        let len = socket.read_buf(&mut buf).await?;
+        match parse_reply(&buf) {
+            // Incomplete reply: read more, unless the server closed the socket.
+            Err(Error::ParseError(error)) if error.is_eof() && len > 0 => continue,
+            result => return result,
+        }
+    }
 }
 
 /// Parse json-rpc reply (defined by spec) and return user data embedded in
