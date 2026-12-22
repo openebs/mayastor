@@ -55,9 +55,17 @@ where
     // define handling of client requests at the server side
     tokio::spawn(async move {
         let (mut socket, _) = server.accept().await.unwrap();
+        // read until a complete request has arrived, the client keeps the socket open
         let mut buf = Vec::new();
-        let _len = socket.read_to_end(&mut buf).await.unwrap();
-        let req: Request = serde_json::from_slice(&buf).unwrap();
+        let req = loop {
+            let len = socket.read_buf(&mut buf).await.unwrap();
+            assert!(len > 0, "client closed before sending a complete request");
+            match serde_json::from_slice::<Request>(&buf) {
+                Ok(req) => break req,
+                Err(error) if error.is_eof() => continue,
+                Err(error) => panic!("invalid request: {}", error),
+            }
+        };
         let resp = handler(req);
         socket.write_all(&resp).await.unwrap();
     });
