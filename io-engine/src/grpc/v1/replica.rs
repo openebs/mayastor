@@ -18,13 +18,19 @@ use crate::{
 use ::function_name::named;
 use futures::FutureExt;
 use io_engine_api::v1::{pool::PoolType, replica::*};
-use std::{convert::TryFrom, ops::Deref, panic::AssertUnwindSafe};
+use std::{
+    collections::hash_map::RandomState, convert::TryFrom, ops::Deref, panic::AssertUnwindSafe,
+};
 use tonic::{Request, Status};
+
+mod pagination;
 
 #[derive(Debug, Clone)]
 pub struct ReplicaService {
     #[allow(unused)]
     name: String,
+    // Clones of this service accept the same tokens until io-engine restarts.
+    page_tokens: RandomState,
     client_context: std::sync::Arc<tokio::sync::RwLock<Option<GrpcClientContext>>>,
 }
 
@@ -101,6 +107,7 @@ impl Default for ReplicaService {
     fn default() -> Self {
         Self {
             name: String::from("ReplicaSvc"),
+            page_tokens: RandomState::new(),
             client_context: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
         }
     }
@@ -154,34 +161,8 @@ impl From<&dyn ReplicaOps> for Replica {
     }
 }
 
-fn filter_replicas_by_replica_type(
-    replica_list: Vec<Replica>,
-    query: Option<list_replica_options::Query>,
-) -> Vec<Replica> {
-    let query = match query {
-        None => return replica_list,
-        Some(query) => query,
-    };
-    replica_list
-        .into_iter()
-        .filter(|replica| {
-            let query = &query;
-
-            let query_fields = [
-                (query.replica, (!replica.is_snapshot && !replica.is_clone)),
-                (query.snapshot, replica.is_snapshot),
-                (query.clone, replica.is_clone),
-                // ... add other fields here as needed
-            ];
-
-            query_fields
-                .iter()
-                .any(|(query_field, replica_field)| match query_field {
-                    true => *replica_field,
-                    false => false,
-                })
-        })
-        .collect()
+fn matches_replica_type(query: &list_replica_options::Query, snapshot: bool, clone: bool) -> bool {
+    (query.replica && !snapshot && !clone) || (query.snapshot && snapshot) || (query.clone && clone)
 }
 
 /// A replica factory with the various types of specific impls.
@@ -211,9 +192,14 @@ impl GrpcReplicaFactory {
                 }
             })
     }
-    pub(crate) async fn list(&self, args: &ListReplicaArgs) -> Result<Vec<Replica>, Status> {
-        let replicas = self.as_factory().list(args).await?;
-        Ok(replicas.into_iter().map(Into::into).collect::<Vec<_>>())
+    fn for_pool_types(pool_types: &[i32]) -> Result<impl Iterator<Item = Self>, Status> {
+        let backends = pool_types
+            .iter()
+            .map(PoolBackend::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self::factories()
+            .into_iter()
+            .filter(move |f| backends.is_empty() || backends.contains(&f.backend())))
     }
     pub(crate) async fn list_ops(
         &self,
@@ -411,26 +397,60 @@ impl ReplicaRpc for ReplicaService {
 
                 let mut replicas = vec![];
 
-                let backends = args
-                    .pooltypes
-                    .iter()
-                    .map(PoolBackend::try_from)
-                    .collect::<Result<Vec<_>, _>>()?;
+                let factories = GrpcReplicaFactory::for_pool_types(&args.pooltypes)?;
                 let query = args.query;
                 let fargs = ListReplicaArgs::from(args);
 
-                for factory in GrpcReplicaFactory::factories()
-                    .into_iter()
-                    .filter(|f| backends.is_empty() || backends.contains(&f.backend()))
-                {
-                    if let Ok(freplicas) = factory.list(&fargs).await {
-                        replicas.extend(freplicas);
+                for factory in factories {
+                    if let Ok(items) = factory.list_ops(&fargs).await {
+                        replicas.extend(items.into_iter().map(Replica::from));
                     }
                 }
 
-                Ok(ListReplicasResponse {
-                    replicas: filter_replicas_by_replica_type(replicas, query),
-                })
+                if let Some(query) = query {
+                    replicas.retain(|r| matches_replica_type(&query, r.is_snapshot, r.is_clone));
+                }
+                Ok(ListReplicasResponse { replicas })
+            })
+        })
+        .await
+    }
+
+    #[named]
+    async fn list_replicas_page(
+        &self,
+        request: Request<ListReplicasPageRequest>,
+    ) -> GrpcResult<ListReplicasPageResponse> {
+        let ctx = GrpcClientContext::new(&request, function_name!());
+        let request = request.into_inner();
+        let options = request.options.unwrap_or_default();
+        let page = pagination::Page::new(
+            &self.page_tokens,
+            &options,
+            request.pagination.unwrap_or_default(),
+        )?;
+        self.shared(ctx, async move {
+            crate::spdk_submit!(async move {
+                let factories = GrpcReplicaFactory::for_pool_types(&options.pooltypes)?;
+                let query = options.query;
+                let args = ListReplicaArgs::from(options);
+                let mut candidates = Vec::new();
+                for factory in factories {
+                    let pool_type = PoolType::from(factory.backend()) as i32;
+                    // An incomplete inventory must not look like a successful final page.
+                    for replica in factory.list_ops(&args).await? {
+                        if let Some(q) = &query {
+                            if !matches_replica_type(q, replica.is_snapshot(), replica.is_clone()) {
+                                continue;
+                            }
+                        }
+                        let key = (pool_type, replica.pool_uuid(), replica.uuid());
+                        if page.includes(&key) {
+                            candidates.push((key, replica));
+                        }
+                    }
+                }
+                page.build(candidates)
             })
         })
         .await

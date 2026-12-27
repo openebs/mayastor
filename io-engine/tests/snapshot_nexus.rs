@@ -36,7 +36,8 @@ use io_engine_tests::file_io::{test_write_to_file, DataSize};
 use nix::errno::Errno;
 
 use io_engine_api::v1::{
-    replica::list_replica_options,
+    common::Pagination,
+    replica::{list_replica_options, ListReplicasPageRequest},
     snapshot::{
         destroy_snapshot_request::Pool, list_snapshots_request, CreateReplicaSnapshotRequest,
         CreateSnapshotCloneRequest, DestroySnapshotRequest,
@@ -1226,6 +1227,34 @@ async fn test_replica_listing_with_query() {
     assert_eq!(replicas.len(), 2);
     assert!(!replicas[0].is_clone && !replicas[0].is_snapshot);
     assert!(!replicas[1].is_clone && !replicas[1].is_snapshot);
+
+    // The two normal replicas must fill exactly two pages despite the snapshots and clone.
+    let mut request = ListReplicasPageRequest {
+        options: Some(ListReplicaOptions {
+            pooluuid: Some(pool_uuid()),
+            query: Some(list_replica_options::Query {
+                replica: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        pagination: Some(Pagination {
+            page_size: 1,
+            ..Default::default()
+        }),
+    };
+    for uuid in [replica1_uuid(), replica2_uuid()] {
+        let page = ms1
+            .replica
+            .list_replicas_page(request.clone())
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(page.replicas.len(), 1);
+        assert_eq!(page.replicas[0].uuid, uuid);
+        assert_eq!(page.next_page_token.is_empty(), uuid == replica2_uuid());
+        request.pagination.as_mut().unwrap().page_token = page.next_page_token;
+    }
 }
 
 #[tokio::test]
