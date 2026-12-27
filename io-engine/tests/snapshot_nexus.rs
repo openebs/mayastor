@@ -1205,21 +1205,18 @@ async fn test_replica_listing_with_query() {
     assert_eq!(replicas.len(), 1);
     assert!(replicas[0].is_clone);
 
-    // List all only replicas.
+    // Compare both RPCs using the same filter for normal replicas.
+    let options = ListReplicaOptions {
+        pooluuid: Some(pool_uuid()),
+        query: Some(list_replica_options::Query {
+            replica: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
     let replicas = ms1
         .replica
-        .list_replicas(ListReplicaOptions {
-            name: None,
-            poolname: None,
-            uuid: None,
-            pooluuid: None,
-            query: Some(list_replica_options::Query {
-                replica: true,
-                snapshot: false,
-                clone: false,
-            }),
-            pooltypes: vec![],
-        })
+        .list_replicas(options.clone())
         .await
         .expect("List should not fail")
         .into_inner()
@@ -1228,22 +1225,14 @@ async fn test_replica_listing_with_query() {
     assert!(!replicas[0].is_clone && !replicas[0].is_snapshot);
     assert!(!replicas[1].is_clone && !replicas[1].is_snapshot);
 
-    // The two normal replicas must fill exactly two pages despite the snapshots and clone.
     let mut request = ListReplicasPageRequest {
-        options: Some(ListReplicaOptions {
-            pooluuid: Some(pool_uuid()),
-            query: Some(list_replica_options::Query {
-                replica: true,
-                ..Default::default()
-            }),
-            ..Default::default()
-        }),
+        options: Some(options),
         pagination: Some(Pagination {
             page_size: 1,
             ..Default::default()
         }),
     };
-    for uuid in [replica1_uuid(), replica2_uuid()] {
+    for (uuid, last) in [(replica1_uuid(), false), (replica2_uuid(), true)] {
         let page = ms1
             .replica
             .list_replicas_page(request.clone())
@@ -1252,7 +1241,7 @@ async fn test_replica_listing_with_query() {
             .into_inner();
         assert_eq!(page.replicas.len(), 1);
         assert_eq!(page.replicas[0].uuid, uuid);
-        assert_eq!(page.next_page_token.is_empty(), uuid == replica2_uuid());
+        assert_eq!(page.next_page_token.is_empty(), last);
         request.pagination.as_mut().unwrap().page_token = page.next_page_token;
     }
 }

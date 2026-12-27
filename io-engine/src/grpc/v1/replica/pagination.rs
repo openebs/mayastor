@@ -26,8 +26,9 @@ impl Page {
     pub(super) fn new(
         tokens: &RandomState,
         options: &ListReplicaOptions,
-        pagination: Pagination,
+        pagination: Option<Pagination>,
     ) -> Result<Self, Status> {
+        let pagination = pagination.unwrap_or_default();
         let mut scope = tokens.build_hasher();
         options.encode_to_vec().hash(&mut scope);
         let mut page = Self {
@@ -118,24 +119,29 @@ mod tests {
         ((0, pool.into(), uuid.into()), replica)
     }
 
-    #[test]
-    fn resume_after_deleted_replica_with_same_id_in_another_pool() {
-        let tokens = RandomState::new();
-        let options = ListReplicaOptions::default();
-        let mut pagination = Pagination {
+    fn first_page(tokens: &RandomState) -> ListReplicasPageResponse {
+        let pagination = Pagination {
             page_size: 1,
             ..Default::default()
         };
-        let first = Page::new(&tokens, &options, pagination.clone())
+        Page::new(tokens, &Default::default(), Some(pagination))
             .unwrap()
             .build(vec![candidate("b", "1"), candidate("a", "1")])
-            .unwrap();
+            .unwrap()
+    }
+
+    #[test]
+    fn resume_after_deleted_replica_with_same_id_in_another_pool() {
+        let tokens = RandomState::new();
+        let first = first_page(&tokens);
         assert_eq!(first.replicas, [candidate("a", "1").1]);
         assert!(!first.next_page_token.is_empty());
 
-        pagination.page_token = first.next_page_token;
-        pagination.page_size = u64::MAX;
-        let page = Page::new(&tokens, &options, pagination).unwrap();
+        let pagination = Pagination {
+            page_size: u64::MAX,
+            page_token: first.next_page_token,
+        };
+        let page = Page::new(&tokens, &Default::default(), Some(pagination)).unwrap();
         // A new entry before the cursor must not move the next page.
         let mut entries = vec![candidate("a", "0"), candidate("b", "1")];
         entries.retain(|(key, _)| page.includes(key));
@@ -147,40 +153,28 @@ mod tests {
     #[test]
     fn reject_malformed_or_out_of_scope_tokens() {
         let tokens = RandomState::new();
-        let options = ListReplicaOptions::default();
-        let mut pagination = Pagination {
-            page_size: 1,
-            ..Default::default()
-        };
-        pagination.page_token = Page::new(&tokens, &options, pagination.clone())
-            .unwrap()
-            .build(vec![candidate("a", "1"), candidate("a", "2")])
-            .unwrap()
-            .next_page_token;
+        let token = first_page(&tokens).next_page_token;
         let changed = ListReplicaOptions {
             poolname: Some("other".into()),
             ..Default::default()
         };
-        for result in [
-            Page::new(&tokens, &changed, pagination.clone()),
-            Page::new(&RandomState::new(), &options, pagination.clone()),
-            Page::new(
-                &tokens,
-                &options,
-                Pagination {
-                    page_token: vec![0xff],
-                    ..Default::default()
-                },
-            ),
+        for (instance, options, page_token) in [
+            (&tokens, changed, token.clone()),
+            (&RandomState::new(), Default::default(), token),
+            (&tokens, Default::default(), vec![0xff]),
         ] {
+            let pagination = Pagination {
+                page_size: 0,
+                page_token,
+            };
+            let result = Page::new(instance, &options, Some(pagination));
             assert_eq!(result.err().unwrap().code(), Code::InvalidArgument);
         }
     }
 
     #[test]
     fn byte_limit_includes_token_and_never_returns_an_empty_continuation() {
-        let page =
-            || Page::new(&RandomState::new(), &Default::default(), Default::default()).unwrap();
+        let page = || Page::new(&RandomState::new(), &Default::default(), None).unwrap();
         let small = candidate("a", "1");
         let mut large = candidate("a", "2");
         // The two entries together fill exactly one response without a token.

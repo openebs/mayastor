@@ -424,11 +424,7 @@ impl ReplicaRpc for ReplicaService {
         let ctx = GrpcClientContext::new(&request, function_name!());
         let request = request.into_inner();
         let options = request.options.unwrap_or_default();
-        let page = pagination::Page::new(
-            &self.page_tokens,
-            &options,
-            request.pagination.unwrap_or_default(),
-        )?;
+        let page = pagination::Page::new(&self.page_tokens, &options, request.pagination)?;
         self.shared(ctx, async move {
             crate::spdk_submit!(async move {
                 let factories = GrpcReplicaFactory::for_pool_types(&options.pooltypes)?;
@@ -439,10 +435,10 @@ impl ReplicaRpc for ReplicaService {
                     let pool_type = PoolType::from(factory.backend()) as i32;
                     // An incomplete inventory must not look like a successful final page.
                     for replica in factory.list_ops(&args).await? {
-                        if let Some(q) = &query {
-                            if !matches_replica_type(q, replica.is_snapshot(), replica.is_clone()) {
-                                continue;
-                            }
+                        if query.is_some_and(|q| {
+                            !matches_replica_type(&q, replica.is_snapshot(), replica.is_clone())
+                        }) {
+                            continue;
                         }
                         let key = (pool_type, replica.pool_uuid(), replica.uuid());
                         if page.includes(&key) {
