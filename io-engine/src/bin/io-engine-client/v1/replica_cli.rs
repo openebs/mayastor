@@ -170,34 +170,28 @@ async fn destroy(mut ctx: Context, args: UuidArgs) -> crate::Result<()> {
 
 async fn list(mut ctx: Context) -> crate::Result<()> {
     let api = &mut ctx.v1.replica;
-    let mut response = v1::replica::ListReplicasResponse::default();
-    let mut pagination = None;
-    loop {
-        let first_page = pagination.is_none();
-        let request = v1::replica::ListReplicasPageRequest {
-            options: None,
-            pagination,
-        };
-        let page = match api.list_replicas_page(request).await {
-            Err(status) if first_page && status.code() == tonic::Code::Unimplemented => {
-                response = api
-                    .list_replicas(v1::replica::ListReplicaOptions::default())
-                    .await
-                    .context(GrpcStatus)?
-                    .into_inner();
-                break;
-            }
-            result => result.context(GrpcStatus)?.into_inner(),
-        };
-        response.replicas.extend(page.replicas);
-        if page.next_page_token.is_empty() {
-            break;
+    let mut received_batch = false;
+    let streamed: Result<_, tonic::Status> = async {
+        let mut stream = api
+            .stream_replicas(v1::replica::ListReplicaOptions::default())
+            .await?
+            .into_inner();
+        let mut response = v1::replica::ListReplicasResponse::default();
+        while let Some(batch) = stream.message().await? {
+            received_batch = true;
+            response.replicas.extend(batch.replicas);
         }
-        pagination = Some(v1::common::Pagination {
-            page_size: 0,
-            page_token: page.next_page_token,
-        });
+        Ok(response)
     }
+    .await;
+    let response = match streamed {
+        Err(status) if !received_batch && status.code() == tonic::Code::Unimplemented => api
+            .list_replicas(v1::replica::ListReplicaOptions::default())
+            .await
+            .context(GrpcStatus)?
+            .into_inner(),
+        result => result.context(GrpcStatus)?,
+    };
 
     match ctx.output {
         OutputFormat::Json => {

@@ -16,21 +16,17 @@ use crate::{
     },
 };
 use ::function_name::named;
-use futures::FutureExt;
+use futures::{stream::BoxStream, FutureExt, StreamExt};
 use io_engine_api::v1::{pool::PoolType, replica::*};
-use std::{
-    collections::hash_map::RandomState, convert::TryFrom, ops::Deref, panic::AssertUnwindSafe,
-};
+use std::{convert::TryFrom, ops::Deref, panic::AssertUnwindSafe};
 use tonic::{Request, Status};
 
-mod pagination;
+mod stream;
 
 #[derive(Debug, Clone)]
 pub struct ReplicaService {
     #[allow(unused)]
     name: String,
-    // Clones of this service accept the same tokens until io-engine restarts.
-    page_tokens: RandomState,
     client_context: std::sync::Arc<tokio::sync::RwLock<Option<GrpcClientContext>>>,
 }
 
@@ -107,7 +103,6 @@ impl Default for ReplicaService {
     fn default() -> Self {
         Self {
             name: String::from("ReplicaSvc"),
-            page_tokens: RandomState::new(),
             client_context: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
         }
     }
@@ -163,6 +158,33 @@ impl From<&dyn ReplicaOps> for Replica {
 
 fn matches_replica_type(query: &list_replica_options::Query, snapshot: bool, clone: bool) -> bool {
     (query.replica && !snapshot && !clone) || (query.snapshot && snapshot) || (query.clone && clone)
+}
+
+async fn collect_replicas(
+    options: ListReplicaOptions,
+    allow_partial: bool,
+) -> Result<ListReplicasResponse, Status> {
+    trace!("{:?}", options);
+    let factories = GrpcReplicaFactory::for_pool_types(&options.pooltypes)?;
+    let query = options.query;
+    let args = ListReplicaArgs::from(options);
+    let mut replicas = Vec::new();
+    for factory in factories {
+        let items = match factory.list_ops(&args).await {
+            Ok(items) => items,
+            // Only the legacy unary RPC tolerates a failed backend.
+            Err(_) if allow_partial => continue,
+            Err(error) => return Err(error),
+        };
+        for replica in items {
+            if query
+                .is_none_or(|q| matches_replica_type(&q, replica.is_snapshot(), replica.is_clone()))
+            {
+                replicas.push(Replica::from(replica));
+            }
+        }
+    }
+    Ok(ListReplicasResponse { replicas })
 }
 
 /// A replica factory with the various types of specific impls.
@@ -391,65 +413,27 @@ impl ReplicaRpc for ReplicaService {
         request: Request<ListReplicaOptions>,
     ) -> GrpcResult<ListReplicasResponse> {
         self.shared(GrpcClientContext::new(&request, function_name!()), async {
-            crate::spdk_submit!(async move {
-                let args = request.into_inner();
-                trace!("{:?}", args);
-
-                let mut replicas = vec![];
-
-                let factories = GrpcReplicaFactory::for_pool_types(&args.pooltypes)?;
-                let query = args.query;
-                let fargs = ListReplicaArgs::from(args);
-
-                for factory in factories {
-                    if let Ok(items) = factory.list_ops(&fargs).await {
-                        replicas.extend(items.into_iter().map(Replica::from));
-                    }
-                }
-
-                if let Some(query) = query {
-                    replicas.retain(|r| matches_replica_type(&query, r.is_snapshot, r.is_clone));
-                }
-                Ok(ListReplicasResponse { replicas })
-            })
+            crate::spdk_submit!(collect_replicas(request.into_inner(), true))
         })
         .await
     }
 
+    type StreamReplicasStream = BoxStream<'static, Result<ListReplicasResponse, Status>>;
+
     #[named]
-    async fn list_replicas_page(
+    async fn stream_replicas(
         &self,
-        request: Request<ListReplicasPageRequest>,
-    ) -> GrpcResult<ListReplicasPageResponse> {
+        request: Request<ListReplicaOptions>,
+    ) -> GrpcResult<Self::StreamReplicasStream> {
         let ctx = GrpcClientContext::new(&request, function_name!());
-        let request = request.into_inner();
-        let options = request.options.unwrap_or_default();
-        let page = pagination::Page::new(&self.page_tokens, &options, request.pagination)?;
-        self.shared(ctx, async move {
-            crate::spdk_submit!(async move {
-                let factories = GrpcReplicaFactory::for_pool_types(&options.pooltypes)?;
-                let query = options.query;
-                let args = ListReplicaArgs::from(options);
-                let mut candidates = Vec::new();
-                for factory in factories {
-                    let pool_type = PoolType::from(factory.backend()) as i32;
-                    // An incomplete inventory must not look like a successful final page.
-                    for replica in factory.list_ops(&args).await? {
-                        if query.is_some_and(|q| {
-                            !matches_replica_type(&q, replica.is_snapshot(), replica.is_clone())
-                        }) {
-                            continue;
-                        }
-                        let key = (pool_type, replica.pool_uuid(), replica.uuid());
-                        if page.includes(&key) {
-                            candidates.push((key, replica));
-                        }
-                    }
-                }
-                page.build(candidates)
+        let response = self
+            .shared(ctx, async move {
+                crate::spdk_submit!(collect_replicas(request.into_inner(), false))
             })
-        })
-        .await
+            .await?;
+
+        // Send batches after releasing the service lock and leaving the SPDK reactor.
+        Ok(response.map(|list| futures::stream::iter(stream::batches(list.replicas)).boxed()))
     }
 
     #[named]

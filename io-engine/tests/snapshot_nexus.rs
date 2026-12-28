@@ -36,8 +36,7 @@ use io_engine_tests::file_io::{test_write_to_file, DataSize};
 use nix::errno::Errno;
 
 use io_engine_api::v1::{
-    common::Pagination,
-    replica::{list_replica_options, ListReplicasPageRequest},
+    replica::list_replica_options,
     snapshot::{
         destroy_snapshot_request::Pool, list_snapshots_request, CreateReplicaSnapshotRequest,
         CreateSnapshotCloneRequest, DestroySnapshotRequest,
@@ -1225,25 +1224,17 @@ async fn test_replica_listing_with_query() {
     assert!(!replicas[0].is_clone && !replicas[0].is_snapshot);
     assert!(!replicas[1].is_clone && !replicas[1].is_snapshot);
 
-    let mut request = ListReplicasPageRequest {
-        options: Some(options),
-        pagination: Some(Pagination {
-            page_size: 1,
-            ..Default::default()
-        }),
-    };
-    for (uuid, last) in [(replica1_uuid(), false), (replica2_uuid(), true)] {
-        let page = ms1
-            .replica
-            .list_replicas_page(request.clone())
-            .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(page.replicas.len(), 1);
-        assert_eq!(page.replicas[0].uuid, uuid);
-        assert_eq!(page.next_page_token.is_empty(), last);
-        request.pagination.as_mut().unwrap().page_token = page.next_page_token;
+    let mut stream = ms1
+        .replica
+        .stream_replicas(options)
+        .await
+        .unwrap()
+        .into_inner();
+    let mut streamed = Vec::new();
+    while let Some(batch) = stream.message().await.unwrap() {
+        streamed.extend(batch.replicas);
     }
+    assert_eq!(streamed, replicas);
 }
 
 #[tokio::test]
