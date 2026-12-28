@@ -237,7 +237,8 @@ impl<T: BdevOps> BdevHandle<T> {
     pub async fn nvme_identify_ctrlr(&self, buffer: &mut DmaBuf) -> Result<(), CoreError> {
         let mut cmd = spdk_nvme_cmd::default();
         cmd.set_opc(nvme_admin_opc::IDENTIFY.into());
-        cmd.nsid = 0xffffffff;
+        // Identify Controller is not namespace specific, so NSID must be 0.
+        cmd.nsid = 0;
         // Controller Identifier
         unsafe { *spdk_rs::libspdk::nvme_cmd_cdw10_get(&mut cmd) = 1 };
         self.nvme_admin(&cmd, Some(buffer)).await
