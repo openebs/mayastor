@@ -169,32 +169,42 @@ async fn destroy(mut ctx: Context, args: UuidArgs) -> crate::Result<()> {
 }
 
 async fn list(mut ctx: Context) -> crate::Result<()> {
-    let response = ctx
-        .v1
-        .replica
-        .list_replicas(v1::replica::ListReplicaOptions {
-            name: None,
-            poolname: None,
-            uuid: None,
-            pooluuid: None,
-            query: None,
-            pooltypes: vec![],
-        })
-        .await
-        .context(GrpcStatus)?;
+    let api = &mut ctx.v1.replica;
+    let mut received_batch = false;
+    let streamed: Result<_, tonic::Status> = async {
+        let mut stream = api
+            .stream_replicas(v1::replica::ListReplicaOptions::default())
+            .await?
+            .into_inner();
+        let mut response = v1::replica::ListReplicasResponse::default();
+        while let Some(batch) = stream.message().await? {
+            received_batch = true;
+            response.replicas.extend(batch.replicas);
+        }
+        Ok(response)
+    }
+    .await;
+    let response = match streamed {
+        Err(status) if !received_batch && status.code() == tonic::Code::Unimplemented => api
+            .list_replicas(v1::replica::ListReplicaOptions::default())
+            .await
+            .context(GrpcStatus)?
+            .into_inner(),
+        result => result.context(GrpcStatus)?,
+    };
 
     match ctx.output {
         OutputFormat::Json => {
             println!(
                 "{}",
-                serde_json::to_string_pretty(&response.get_ref())
+                serde_json::to_string_pretty(&response)
                     .unwrap()
                     .to_colored_json_auto()
                     .unwrap()
             );
         }
         OutputFormat::Default => {
-            let replicas = &response.get_ref().replicas;
+            let replicas = &response.replicas;
 
             if replicas.is_empty() {
                 ctx.v1("No replicas found");

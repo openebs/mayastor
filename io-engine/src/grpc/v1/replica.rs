@@ -16,10 +16,12 @@ use crate::{
     },
 };
 use ::function_name::named;
-use futures::FutureExt;
+use futures::{stream::BoxStream, FutureExt, StreamExt};
 use io_engine_api::v1::{pool::PoolType, replica::*};
 use std::{convert::TryFrom, ops::Deref, panic::AssertUnwindSafe};
 use tonic::{Request, Status};
+
+mod stream;
 
 #[derive(Debug, Clone)]
 pub struct ReplicaService {
@@ -154,34 +156,35 @@ impl From<&dyn ReplicaOps> for Replica {
     }
 }
 
-fn filter_replicas_by_replica_type(
-    replica_list: Vec<Replica>,
-    query: Option<list_replica_options::Query>,
-) -> Vec<Replica> {
-    let query = match query {
-        None => return replica_list,
-        Some(query) => query,
-    };
-    replica_list
-        .into_iter()
-        .filter(|replica| {
-            let query = &query;
+fn matches_replica_type(query: &list_replica_options::Query, snapshot: bool, clone: bool) -> bool {
+    (query.replica && !snapshot && !clone) || (query.snapshot && snapshot) || (query.clone && clone)
+}
 
-            let query_fields = [
-                (query.replica, (!replica.is_snapshot && !replica.is_clone)),
-                (query.snapshot, replica.is_snapshot),
-                (query.clone, replica.is_clone),
-                // ... add other fields here as needed
-            ];
-
-            query_fields
-                .iter()
-                .any(|(query_field, replica_field)| match query_field {
-                    true => *replica_field,
-                    false => false,
-                })
-        })
-        .collect()
+async fn collect_replicas(
+    options: ListReplicaOptions,
+    allow_partial: bool,
+) -> Result<ListReplicasResponse, Status> {
+    trace!("{:?}", options);
+    let factories = GrpcReplicaFactory::for_pool_types(&options.pooltypes)?;
+    let query = options.query;
+    let args = ListReplicaArgs::from(options);
+    let mut replicas = Vec::new();
+    for factory in factories {
+        let items = match factory.list_ops(&args).await {
+            Ok(items) => items,
+            // Only the legacy unary RPC tolerates a failed backend.
+            Err(_) if allow_partial => continue,
+            Err(error) => return Err(error),
+        };
+        for replica in items {
+            if query
+                .is_none_or(|q| matches_replica_type(&q, replica.is_snapshot(), replica.is_clone()))
+            {
+                replicas.push(Replica::from(replica));
+            }
+        }
+    }
+    Ok(ListReplicasResponse { replicas })
 }
 
 /// A replica factory with the various types of specific impls.
@@ -211,9 +214,14 @@ impl GrpcReplicaFactory {
                 }
             })
     }
-    pub(crate) async fn list(&self, args: &ListReplicaArgs) -> Result<Vec<Replica>, Status> {
-        let replicas = self.as_factory().list(args).await?;
-        Ok(replicas.into_iter().map(Into::into).collect::<Vec<_>>())
+    fn for_pool_types(pool_types: &[i32]) -> Result<impl Iterator<Item = Self>, Status> {
+        let backends = pool_types
+            .iter()
+            .map(PoolBackend::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self::factories()
+            .into_iter()
+            .filter(move |f| backends.is_empty() || backends.contains(&f.backend())))
     }
     pub(crate) async fn list_ops(
         &self,
@@ -405,35 +413,27 @@ impl ReplicaRpc for ReplicaService {
         request: Request<ListReplicaOptions>,
     ) -> GrpcResult<ListReplicasResponse> {
         self.shared(GrpcClientContext::new(&request, function_name!()), async {
-            crate::spdk_submit!(async move {
-                let args = request.into_inner();
-                trace!("{:?}", args);
-
-                let mut replicas = vec![];
-
-                let backends = args
-                    .pooltypes
-                    .iter()
-                    .map(PoolBackend::try_from)
-                    .collect::<Result<Vec<_>, _>>()?;
-                let query = args.query;
-                let fargs = ListReplicaArgs::from(args);
-
-                for factory in GrpcReplicaFactory::factories()
-                    .into_iter()
-                    .filter(|f| backends.is_empty() || backends.contains(&f.backend()))
-                {
-                    if let Ok(freplicas) = factory.list(&fargs).await {
-                        replicas.extend(freplicas);
-                    }
-                }
-
-                Ok(ListReplicasResponse {
-                    replicas: filter_replicas_by_replica_type(replicas, query),
-                })
-            })
+            crate::spdk_submit!(collect_replicas(request.into_inner(), true))
         })
         .await
+    }
+
+    type StreamReplicasStream = BoxStream<'static, Result<ListReplicasResponse, Status>>;
+
+    #[named]
+    async fn stream_replicas(
+        &self,
+        request: Request<ListReplicaOptions>,
+    ) -> GrpcResult<Self::StreamReplicasStream> {
+        let ctx = GrpcClientContext::new(&request, function_name!());
+        let response = self
+            .shared(ctx, async move {
+                crate::spdk_submit!(collect_replicas(request.into_inner(), false))
+            })
+            .await?;
+
+        // Send batches after releasing the service lock and leaving the SPDK reactor.
+        Ok(response.map(|list| futures::stream::iter(stream::batches(list.replicas)).boxed()))
     }
 
     #[named]
