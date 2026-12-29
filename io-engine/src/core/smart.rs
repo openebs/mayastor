@@ -512,22 +512,51 @@ async fn run_smartctl(path: &str) -> Result<SmartData, CoreError> {
     })?;
 
     // If smartctl could not open / identify the device there is no usable data.
-    // smartctl reports why in its own `messages` array (e.g. "Unable to detect
-    // device type") -- surface that instead of a bare "not supported".
     if json.get("device").is_none() {
-        let reason = json
-            .pointer("/smartctl/messages/0/string")
-            .and_then(Value::as_str)
-            .map(|msg| format!("smartctl couldn't read '{path}': {msg}"))
-            .unwrap_or_else(|| format!("smartctl produced no usable output for '{path}'"));
-        warn!("{reason}");
-        return Err(CoreError::SmartctlFailed {
-            reason,
-            source: Errno::ENXIO,
-        });
+        // Only looked up on failure, so that it costs nothing when the device is readable.
+        let missing = matches!(
+            tokio::fs::metadata(path).await,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        );
+        let error = smartctl_device_error(path, &json, missing);
+        warn!("Failed to read SMART data of '{path}': {error}");
+        return Err(error);
     }
 
     Ok(parse_smartctl(&json))
+}
+
+/// The error for a device which smartctl could not open or identify.
+/// smartctl reports why in its own `messages` array, but it guesses the device
+/// type from the name of the device. This means "Unable to detect device type"
+/// is reported both for existing devices which have no SMART (e.g. loop, virtio
+/// and device-mapper) and for a removed device whose `/dev/disk/by-id` link is
+/// gone, so whether the path is `missing` is needed to tell them apart.
+fn smartctl_device_error(path: &str, json: &Value, missing: bool) -> CoreError {
+    if missing {
+        return CoreError::SmartDeviceNotFound {
+            path: path.to_string(),
+        };
+    }
+
+    let message = json
+        .pointer("/smartctl/messages/0/string")
+        .and_then(Value::as_str);
+    match message {
+        Some(msg) if msg.ends_with("Unable to detect device type") => {
+            CoreError::SmartNotSupported {
+                device: path.to_string(),
+            }
+        }
+        Some(msg) => CoreError::SmartctlFailed {
+            reason: format!("smartctl couldn't read '{path}': {msg}"),
+            source: Errno::ENXIO,
+        },
+        None => CoreError::SmartctlFailed {
+            reason: format!("smartctl produced no usable output for '{path}'"),
+            source: Errno::ENXIO,
+        },
+    }
 }
 
 /// Extract device identity/inventory data (model, serial, capacity, ...) from
@@ -1218,5 +1247,61 @@ mod tests {
         assert_eq!(e.submission_queue_id, 0);
         assert_eq!(e.status_field, 24582);
         assert_eq!(e.lba, Some(0));
+    }
+
+    /// The smartctl JSON of a device it couldn't open or identify.
+    fn smartctl_failure(message: &str) -> Value {
+        serde_json::json!({
+            "smartctl": {"messages": [{"string": message, "severity": "error"}]}
+        })
+    }
+
+    #[test]
+    fn smartctl_error_of_missing_device() {
+        // The message depends on the name of the device, but not our error.
+        for (path, message) in [
+            (
+                "/dev/disk/by-id/gone",
+                "/dev/disk/by-id/gone: Unable to detect device type",
+            ),
+            (
+                "/dev/sdzz",
+                "Smartctl open device: /dev/sdzz failed: No such device",
+            ),
+        ] {
+            let error = smartctl_device_error(path, &smartctl_failure(message), true);
+            assert_eq!(
+                error.to_string(),
+                format!("device '{path}' not found, it may have been removed")
+            );
+        }
+    }
+
+    #[test]
+    fn smartctl_error_of_existing_device_without_smart() {
+        let json = smartctl_failure("/dev/loop0: Unable to detect device type");
+        let error = smartctl_device_error("/dev/loop0", &json, false);
+        assert_eq!(
+            error.to_string(),
+            "SMART is not supported for this device type (/dev/loop0)"
+        );
+    }
+
+    #[test]
+    fn smartctl_error_of_existing_device_keeps_smartctl_message() {
+        let json = smartctl_failure("Smartctl open device: /dev/sda failed: Permission denied");
+        let error = smartctl_device_error("/dev/sda", &json, false);
+        assert_eq!(
+            error.to_string(),
+            "failed to read device health via smartctl: smartctl couldn't read '/dev/sda': \
+             Smartctl open device: /dev/sda failed: Permission denied"
+        );
+
+        let error = smartctl_device_error("/dev/sda", &serde_json::json!({}), false);
+        assert_eq!(
+            error.to_string(),
+            "failed to read device health via smartctl: \
+             smartctl produced no usable output for '/dev/sda'"
+        );
     }
 }

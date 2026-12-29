@@ -142,7 +142,7 @@ impl BlockDevice for SpdkBlockDevice {
         // excludes file-backed aio/uring bdevs (e.g.
         // `aio:///var/local/openebs/blob?size=100GiB`), whose name is a
         // regular file path, not a `/dev` node -- there's no physical disk to
-        // query, so they fall through to the generic NotSupported below.
+        // query, so they fall through to the SmartNotSupported below.
         if (driver == "aio" || driver == "uring") && name.starts_with("/dev/") {
             return crate::core::smart::read_smart_data(&name).await;
         }
@@ -150,9 +150,11 @@ impl BlockDevice for SpdkBlockDevice {
         // VFIO-bound NVMe (pcie:// -> SPDK nvme bdev) has no /dev node; read the
         // SMART/Health log page via the existing bdev NVMe admin passthru path.
         if driver != "nvme" {
-            return Err(CoreError::NotSupported {
-                source: Errno::ENXIO,
-            });
+            let device = match driver.as_str() {
+                "aio" | "uring" => format!("{driver} file"),
+                _ => driver,
+            };
+            return Err(CoreError::SmartNotSupported { device });
         }
 
         let hdl = UntypedBdevHandle::open_with_bdev(&self.0, false)?;

@@ -193,6 +193,10 @@ pub enum CoreError {
     NotSupported { source: Errno },
     #[snafu(display("failed to read device health via smartctl: {reason}"))]
     SmartctlFailed { reason: String, source: Errno },
+    #[snafu(display("device '{path}' not found, it may have been removed"))]
+    SmartDeviceNotFound { path: String },
+    #[snafu(display("SMART is not supported for this device type ({device})"))]
+    SmartNotSupported { device: String },
     #[snafu(display("failed to configure reactor: {source}"))]
     ReactorConfigureFailed { source: Errno },
     #[snafu(display("Failed to allocate DMA buffer of {size} bytes"))]
@@ -250,6 +254,8 @@ impl ToErrno for CoreError {
             Self::NvmeAdminFailed { source, .. } => *source,
             Self::NotSupported { source, .. } => *source,
             Self::SmartctlFailed { source, .. } => *source,
+            Self::SmartDeviceNotFound { .. } => Errno::ENODEV,
+            Self::SmartNotSupported { .. } => Errno::ENOTSUP,
             Self::ReactorConfigureFailed { source, .. } => *source,
             Self::DmaAllocationFailed { .. } => Errno::ENOMEM,
             Self::DeviceStatisticsFailed { source, .. } => *source,
