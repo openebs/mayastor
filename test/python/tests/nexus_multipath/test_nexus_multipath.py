@@ -381,10 +381,19 @@ def test_nexus_multipath(
         ), "should have write exclusive, all registrants reservation"
         assert report["regctl"] == 2, "should have 2 registered controllers"
         assert report["ptpls"] == 0, "should have Persist Through Power Loss State of 0"
-        for i in range(2):
+        # SPDK >= 26.05 reports the controller ID of the controller each
+        # registrant (here: each nexus) is connected through. It used to
+        # report the "dynamic" ID 0xFFFF for everyone. Valid IDs are in
+        # 1..0xFFEF (0xFFF0..0xFFFF are reserved), and the two nexuses use
+        # two different connections, so their IDs must differ.
+        cntlids = [report["regctlext"][i]["cntlid"] for i in range(2)]
+        for cntlid in cntlids:
             assert (
-                report["regctlext"][i]["cntlid"] == 0xFFFF
-            ), "should have dynamic controller ID"
+                0 < cntlid < 0xFFF0
+            ), f"should report a real controller ID, got {cntlid:#x}"
+        assert (
+            cntlids[0] != cntlids[1]
+        ), "registrants should have distinct controller IDs"
         assert report["regctlext"][0]["rkey"] == resv_key
         assert report["regctlext"][1]["rkey"] == resv_key_2
         assert (report["regctlext"][0]["rcsts"] & 0x1) == 1

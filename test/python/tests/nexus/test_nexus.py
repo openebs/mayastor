@@ -374,8 +374,8 @@ def test_nexus_resv_key(create_nexus_v2, nexus_name, nexus_uuid, mayastors, resv
         assert report["regctl"] == 1, "should have 1 registered controller"
         assert report["ptpls"] == 0, "should have Persist Through Power Loss State of 0"
         assert (
-            report["regctlext"][0]["cntlid"] == 0xFFFF
-        ), "should have dynamic controller ID"
+            0 < report["regctlext"][0]["cntlid"] < 0xFFF0
+        ), f"should report a real controller ID, got {report['regctlext'][0]['cntlid']:#x}"
 
         # reservation status reserved
         assert (report["regctlext"][0]["rcsts"] & 0x1) == 1
@@ -419,8 +419,8 @@ def test_nexus_preempt_key(
         assert report["regctl"] == 1, "should have 1 registered controller"
         assert report["ptpls"] == 0, "should have Persist Through Power Loss State of 0"
         assert (
-            report["regctlext"][0]["cntlid"] == 0xFFFF
-        ), "should have dynamic controller ID"
+            0 < report["regctlext"][0]["cntlid"] < 0xFFF0
+        ), f"should report a real controller ID, got {report['regctlext'][0]['cntlid']:#x}"
 
         # reservation status reserved
         assert (report["regctlext"][0]["rcsts"] & 0x1) == 1
